@@ -1,0 +1,1045 @@
+---
+title: "Detección de biomarcadores de expresión génica en adenocarcinoma de pulmón
+  mediante un pipeline reproducible de RNA-seq y validación funcional"
+author: "Ander"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+  pdf document:
+    toc: true
+  html_document:
+    toc: true
+    highlight: tango
+    theme: cerulean
+always_allow_html: true
+---
+
+```{r}
+knitr::opts_chunk$set(error = TRUE)
+```
+
+
+```{r setup, echo = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE, comment=NA)
+```
+
+```{r}
+# Cargar librerías
+library(tidyverse)
+library(limma)
+library(edgeR)        
+library(EnhancedVolcano)
+library(pheatmap)
+library(ggplot2)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(enrichplot)
+library(dplyr)
+library(ggvenn)
+library(tibble)
+```
+
+Dataset principal
+```{r}
+# Explorar archivo metadatos
+readLines("GSE81089_series_matrix.txt", n = 40)
+```
+
+```{r}
+# Explorar archivo expresión
+expr <- read.table("GSE81089_norm_counts_TPM_GRCh38.p13_NCBI.tsv",
+                   header = TRUE,
+                   sep = "\t",
+                   row.names = 1,
+                   check.names = FALSE)
+
+dim(expr)
+head(expr[, 1:6])
+```
+
+```{r}
+# Leer líneas de metadatos de los samples
+lines <- readLines("GSE81089_series_matrix.txt")
+
+# Filtrar las líneas que contienen los sample characteristics
+sample_lines <- lines[grepl("!Sample_characteristics_ch1", lines)]
+
+# Extraer IDs GSM de las líneas que contienen Tumor/Normal
+gsm_line <- lines[grepl("^!Sample_geo_accession", lines)]
+gsm_ids <- unlist(strsplit(gsub("!Sample_geo_accession\\t", "", gsm_line), "\t"))
+
+# Extraer tipo Tumor/Normal (última letra del sample ID)
+sample_ids <- unlist(strsplit(gsub("!Sample_characteristics_ch1\\t", "", sample_lines), "\t"))
+sample_type <- ifelse(grepl("T$", sample_ids), "Tumor", "Normal")
+
+# Crear data frame mapeo GSM Tumor/Normal
+sample_map <- data.frame(GSM = gsm_ids, Type = sample_type)
+head(sample_map)
+```
+
+```{r}
+# Mostrar las primeras líneas de características
+sample_lines[1:5]
+```
+
+```{r}
+# Leer líneas del archivo
+lines <- readLines("GSE81089_series_matrix.txt")
+
+# Extraer las líneas relevantes
+gsm_line <- lines[grepl("^!Sample_geo_accession", lines)]
+sample_line <- lines[grepl("tumor \\(t\\) or normal \\(n\\)", lines)]
+
+# Separar los valores por tabulación
+gsm_ids <- unlist(strsplit(gsub("!Sample_geo_accession\\t", "", gsm_line), "\t"))
+sample_info <- unlist(strsplit(gsub("!Sample_characteristics_ch1\\t", "", sample_line), "\t"))
+
+# Limpiar comillas
+sample_info <- gsub('"', "", sample_info)
+
+# Extraer la última letra (T o N)
+sample_type <- ifelse(grepl("T$", sample_info), "Tumor",
+                      ifelse(grepl("N$", sample_info), "Normal", NA))
+
+# Crear el data frame de mapeo GSM → tipo de muestra
+sample_map <- data.frame(GSM = gsm_ids, Type = sample_type)
+
+# Verificamos cuántas hay de cada tipo
+table(sample_map$Type)
+```
+
+```{r}
+#Explorar nombres de columnas de expr
+head(colnames(expr))
+```
+
+```{r}
+#Explorar columna GSM
+head(sample_map$GSM)
+```
+
+```{r}
+#Explorar sample_map
+head(sample_map)
+```
+
+```{r}
+# Limpiar comillas y espacios en los nombres de columnas y en el sample_map
+colnames(expr) <- trimws(gsub('"', '', colnames(expr)))
+sample_map$GSM <- trimws(gsub('"', '', sample_map$GSM))
+
+# Emparejar ambos objetos
+sample_condition <- sample_map$Type[match(colnames(expr), sample_map$GSM)]
+sample_condition <- factor(sample_condition, levels = c("Normal", "Tumor"))
+
+# Comprobar
+table(sample_condition)
+```
+
+```{r}
+# expr: matriz de TPMs, filas=genes, columnas=samples
+# sample_map: dataframe con GSM y Type ("Normal" o "Tumor")
+# Transformar TPM a log2(TPM+1)
+expr_log2 <- log2(expr + 1)
+
+# Definir diseño del modelo
+design <- model.matrix(~ sample_condition)
+colnames(design)
+# Intercepto + Tumor vs Normal
+
+# Aplicar voom de limma
+v <- voom(expr_log2, design, plot = TRUE)
+
+# Ajustar modelo lineal
+fit <- lmFit(v, design)
+fit <- eBayes(fit)
+
+# Obtener genes diferencialmente expresados (Tumor vs Normal)
+# coef=2 corresponde a Tumor vs Normal
+deg_results <- topTable(fit, coef = 2, number = Inf, adjust.method = "BH")
+
+# Ver resultados principales
+head(deg_results)
+
+# Filtrar genes significativos
+deg_sig <- deg_results %>% filter(adj.P.Val < 0.05 & abs(logFC) > 1)
+dim(deg_sig)
+head(deg_sig)
+```
+
+```{r}
+# Crear la columna de significancia directamente en deg_results
+deg_results$Significant <- "No"
+deg_results$Significant[deg_results$adj.P.Val < 0.05 & deg_results$logFC > 1] <- "Up"
+deg_results$Significant[deg_results$adj.P.Val < 0.05 & deg_results$logFC < -1] <- "Down"
+```
+
+```{r}
+# Volcano plot
+ggplot(deg_results, aes(x = logFC, y = -log10(adj.P.Val), color = Significant)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_color_manual(values = c("Down" = "blue", "Up" = "red", "No" = "grey")) +
+  theme_minimal() +
+  labs(title = "Volcano plot: Tumor vs Normal",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "black") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black")
+```
+
+```{r}
+# Convertir IDs a nombres de genes
+gene_symbols <- mapIds(org.Hs.eg.db,
+                       keys = rownames(deg_results),
+                       column = "SYMBOL",
+                       keytype = "ENTREZID",
+                       multiVals = "first")
+
+# Añadir columna con nombres de genes al resultado
+deg_results$GeneSymbol <- gene_symbols
+
+# Verificar las primeras filas
+head(deg_results[, c("GeneSymbol", "logFC", "adj.P.Val")])
+```
+
+```{r}
+# Seleccionar los 20 genes más significativos por ID original
+top_gene_ids <- rownames(deg_results[order(deg_results$adj.P.Val), ])[1:20]
+top_gene_ids <- top_gene_ids[top_gene_ids %in% rownames(expr)]
+
+# Extraer submatriz de expresión
+expr_top <- expr[top_gene_ids, sample_map$GSM, drop = FALSE]
+
+# Convertir a numérico
+expr_top <- apply(expr_top, 2, as.numeric)
+rownames(expr_top) <- top_gene_ids
+
+# Crear anotación para las muestras
+annotation_col <- data.frame(
+  Condition = factor(sample_map$Type)
+)
+rownames(annotation_col) <- sample_map$GSM
+
+# Añadir nombres de genes (GeneSymbol) para mostrar en el heatmap
+# Asegúrate de que deg_results tiene columna GeneSymbol
+gene_symbols <- deg_results$GeneSymbol[match(top_gene_ids, rownames(deg_results))]
+
+# Sustituir rownames por los nombres de gen si existen
+rownames(expr_top) <- ifelse(is.na(gene_symbols) | gene_symbols == "",
+                             top_gene_ids,
+                             gene_symbols)
+
+# Dibujar el heatmap
+pheatmap(
+  expr_top,
+  scale = "row",
+  annotation_col = annotation_col,
+  show_rownames = TRUE,
+  show_colnames = FALSE,
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  main = "Top 20 genes más significativos"
+)
+```
+
+```{r}
+# Ordenar por adj.P.Val ascendente
+deg_results_ordered <- deg_results[order(deg_results$adj.P.Val), ]
+
+# Ver los 10 genes más significativos
+head(deg_results_ordered, 10)
+```
+
+```{r}
+# Crear objeto con los 20 genes más significativos
+top_genes <- head(deg_results_ordered, 20)
+top_genes
+```
+
+```{r}
+# Genes sobreexpresados
+up_genes <- deg_results_ordered[deg_results_ordered$logFC > 0, ]
+# Genes infraexpresados
+down_genes <- deg_results_ordered[deg_results_ordered$logFC < 0, ]
+
+# Ver los 10 primeros de cada grupo
+head(up_genes, 10)
+head(down_genes, 10)
+```
+
+```{r}
+# Filtrar solo genes Up o Down según la columna Significant
+up_genes_filtered <- up_genes[up_genes$Significant == "Up", ]
+down_genes_filtered <- down_genes[down_genes$Significant == "Down", ]
+
+# Ordenar por adj.P.Val ascendente y tomar los top 10
+top_up <- head(up_genes_filtered[order(up_genes_filtered$adj.P.Val), ], 10)
+top_down <- head(down_genes_filtered[order(down_genes_filtered$adj.P.Val), ], 10)
+
+# Ver resultados
+top_up
+top_down
+```
+
+```{r}
+# Seleccionar genes significativos
+deg_sig <- subset(deg_results, adj.P.Val < 0.05 & abs(logFC) > 1)
+
+# Extraer los nombres de genes (símbolos)
+gene_symbols <- deg_sig$GeneSymbol
+
+# Convertir a ENTREZ IDs (requerido por GO)
+gene_entrez <- mapIds(org.Hs.eg.db,
+                      keys = gene_symbols,
+                      column = "ENTREZID",
+                      keytype = "SYMBOL",
+                      multiVals = "first")
+
+# Eliminar NAs
+gene_entrez <- na.omit(gene_entrez)
+```
+
+```{r}
+# Análisis de enriquecimiento GO
+ego_bp <- enrichGO(gene = gene_entrez,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = "ENTREZID",
+                   ont = "BP",
+                   pAdjustMethod = "BH",
+                   qvalueCutoff = 0.05,
+                   readable = TRUE)
+```
+
+```{r}
+# Ver los términos GO más enriquecidos
+head(ego_bp)
+
+# Visualizar los top 10
+barplot(ego_bp, showCategory = 10, title = "GO - Biological Process")
+dotplot(ego_bp, showCategory = 10, title = "GO - Biological Process")
+```
+
+```{r}
+# Seleccionar genes con mayor varianza para PCA (mejor separación)
+expr_var <- apply(expr, 1, var)
+top_var_genes <- names(sort(expr_var, decreasing = TRUE))[1:500]
+expr_pca <- t(expr[top_var_genes, ])
+
+# PCA
+pca <- prcomp(expr_pca, scale. = TRUE)
+
+# DataFrame con resultados
+pca_df <- data.frame(
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  Condition = sample_map$Type
+)
+
+# Gráfico
+ggplot(pca_df, aes(x = PC1, y = PC2, color = Condition)) +
+  geom_point(size = 3, alpha = 0.8) +
+  theme_minimal(base_size = 14) +
+  labs(title = "PCA de muestras (Top 500 genes variables)",
+       x = paste0("PC1 (", round(summary(pca)$importance[2,1]*100, 1), "% var)"),
+       y = paste0("PC2 (", round(summary(pca)$importance[2,2]*100, 1), "% var)")) +
+  scale_color_manual(values = c("Normal" = "#00AFBB", "Tumor" = "#E7B800"))
+```
+
+```{r}
+summary(pca)$importance
+```
+
+```{r}
+#Seleccionar los 20 genes más significativos en lista
+top_genes <- rownames(head(deg_results, 20))
+
+# Seleccionar top 20 genes diferenciales
+expr_top <- t(expr[top_genes, ])
+
+# Reemplazar nombres de genes por símbolos
+gene_symbols <- deg_results[top_genes, "GeneSymbol"]
+colnames(expr_top) <- gene_symbols
+
+# Matriz de correlación
+cor_matrix <- cor(expr_top, method = "pearson")
+
+# Heatmap de correlaciones
+pheatmap(cor_matrix, 
+         main = "Correlación entre genes diferenciales (Top 20)",
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation")
+```
+
+```{r}
+# Crear data.frame base con símbolo y estadístico t
+gsea_input_df <- data.frame(
+  SYMBOL = deg_results$GeneSymbol,
+  stat = deg_results$t,
+  stringsAsFactors = FALSE
+)
+
+# Mapear SYMBOL -> ENTREZID
+map_entrez <- mapIds(
+  org.Hs.eg.db,
+  keys = gsea_input_df$SYMBOL,
+  column = "ENTREZID",
+  keytype = "SYMBOL",
+  multiVals = "first"
+)
+
+gsea_input_df$ENTREZID <- map_entrez
+
+# Quitar NAs
+gsea_input_df <- gsea_input_df[!is.na(gsea_input_df$ENTREZID) & !is.na(gsea_input_df$stat), ]
+
+# Si hay genes con el mismo ENTREZID, quedarse con el más significativo (mayor |t|)
+gsea_input_df <- gsea_input_df %>%
+  group_by(ENTREZID) %>%
+  slice_max(order_by = abs(stat), n = 1) %>%
+  ungroup()
+
+# Crear vector nombrado ordenado
+geneList <- gsea_input_df$stat
+names(geneList) <- gsea_input_df$ENTREZID
+geneList <- sort(geneList, decreasing = TRUE)
+
+# Comprobar que no hay duplicados
+length(geneList) == length(unique(names(geneList)))
+```
+
+```{r}
+# Análisis GSEA
+gsea_go <- gseGO(
+  geneList = geneList,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  keyType = "ENTREZID",
+  minGSSize = 10,
+  maxGSSize = 500,
+  pvalueCutoff = 0.05,
+  verbose = TRUE
+)
+```
+
+```{r}
+# GO
+if (!is.null(gsea_go) && nrow(as.data.frame(gsea_go)) > 0) {
+  dotplot(gsea_go, showCategory = 10, split = NULL) + ggtitle("GSEA GO (BP)") + theme(axis.text.y = element_text(size = 9))
+} else {
+  message("gsea_go sin resultados significativos")
+}
+```
+
+```{r}
+# Ridgeplot
+if (!is.null(gsea_go) && nrow(as.data.frame(gsea_go)) > 0) {
+  ridgeplot(gsea_go, showCategory = 10) +
+    ggtitle("Ridgeplot GSEA GO") +
+    xlab("Enrichment Score") +
+    theme(axis.text.y = element_text(size = 9))
+}
+```
+
+Dataset validación
+```{r}
+# Explorar archivo metadatos
+readLines("GSE40419_series_matrix.txt", n = 40)
+```
+
+```{r}
+#Explorar archivo de expresión
+expresion <- read.table("GSE40419_LC-87_RPKM_expression.txt",
+                   header = TRUE,
+                   sep = "\t",
+                   check.names = FALSE)
+
+#Eliminar genes duplicados y poner nombres de genes como nombres de filas
+expr4 <- expresion[!duplicated(expresion[,1]), ]
+rownames(expr4) <- expr4[,1]
+expr4 <- expr4[,-1]
+
+dim(expr4)
+head(expr4[, 1:6])
+```
+
+```{r}
+# Leer líneas del archivo de metadatos
+lines4 <- readLines("GSE40419_series_matrix.txt")
+
+# Extraer los IDs de las muestras (GSM)
+gsm_line4 <- lines4[grepl("^!Sample_geo_accession", lines4)]
+
+# Extraer la línea con la información de tipo de muestra
+source_line4 <- lines4[grepl("^!Sample_source_name_ch1", lines4)]
+
+# Separar los valores por tabulación
+gsm_ids4 <- unlist(strsplit(gsub("!Sample_geo_accession\\t", "", gsm_line4), "\t"))
+sample_info4 <- unlist(strsplit(gsub("!Sample_source_name_ch1\\t", "", source_line4), "\t"))
+
+# Limpiar posibles comillas
+sample_info4 <- gsub('"', "", sample_info4)
+
+# Clasificar según el texto
+sample_type4 <- ifelse(grepl("Lung cancer cells", sample_info4, ignore.case = TRUE), "Tumor",
+                      ifelse(grepl("Adjacent lung normal cells", sample_info4, ignore.case = TRUE), "Normal", NA))
+
+# Crear el data frame de mapeo GSM → tipo de muestra
+sample_map4 <- data.frame(GSM = gsm_ids4, Type = sample_type4)
+
+# Mostrar resumen
+table(sample_map4$Type)
+
+# Vista previa
+head(sample_map4)
+```
+```{r}
+#Eliminar columnas no numéricas incluidas en el archivo de expresión
+expr_mat <- expr4[, !(colnames(expr4) %in% c("accession", "chrom", "start", "end", "strand"))]
+```
+
+```{r}
+# Leer líneas del archivo de metadatos
+lines <- readLines("GSE40419_series_matrix.txt")
+
+# Extraer títulos y accesiones
+title_line <- lines[grepl("^!Sample_title", lines)]
+gsm_line   <- lines[grepl("^!Sample_geo_accession", lines)]
+
+# Separar por tabulador y limpiar
+titles <- unlist(strsplit(gsub("!Sample_title\\t", "", title_line), "\t"))
+titles <- gsub('"', '', titles)
+titles <- trimws(titles)
+
+gsm_ids <- unlist(strsplit(gsub("!Sample_geo_accession\\t", "", gsm_line), "\t"))
+gsm_ids <- gsub('"', '', gsm_ids)
+gsm_ids <- trimws(gsm_ids)
+
+# Crear un data frame de mapeo LC_ → GSM
+title_to_gsm <- data.frame(Title = titles, GSM = gsm_ids)
+
+head(title_to_gsm)
+```
+
+```{r}
+# Renombrar las columnas usando el mapeo
+colnames(expr_mat) <- title_to_gsm$GSM[match(colnames(expr_mat), title_to_gsm$Title)]
+
+# Comprobar que se reemplazaron correctamente
+head(colnames(expr_mat))
+```
+
+
+```{r}
+# Limpiar comillas y espacios en los nombres de columnas y en el sample_map
+colnames(expr_mat) <- trimws(gsub('"', '', colnames(expr_mat)))
+sample_map4$GSM <- trimws(gsub('"', '', sample_map4$GSM))
+
+# Emparejar de nuevo
+condition4 <- sample_map4$Type[match(colnames(expr_mat), sample_map4$GSM)]
+condition4 <- factor(condition4, levels = c("Normal", "Tumor"))
+
+# Comprobar de nuevo
+table(condition4)
+```
+
+
+```{r}
+# expr_mat: matriz de RPKMs, filas=genes, columnas=samples
+# sample_map4: dataframe con GSM y Type ("Normal" o "Tumor")
+# Transformar TPM a log2(TPM+1)
+expr_log2_4 <- log2(expr_mat + 1)
+
+# Definir diseño del modelo
+design <- model.matrix(~ condition4)
+colnames(design)
+# Intercepto + Tumor vs Normal
+
+# Aplicar voom de limma
+v <- voom(expr_log2_4, design, plot = TRUE)
+
+# Ajustar modelo lineal
+fit <- lmFit(v, design)
+fit <- eBayes(fit)
+
+# Obtener genes diferencialmente expresados (Tumor vs Normal)
+# coef=2 corresponde a Tumor vs Normal
+deg_results4 <- topTable(fit, coef = 2, number = Inf, adjust.method = "BH")
+
+# Ver resultados principales
+head(deg_results4)
+
+# Filtrar genes significativos
+deg_sig4 <- deg_results4 %>% filter(adj.P.Val < 0.05 & abs(logFC) > 1)
+dim(deg_sig4)
+head(deg_sig4)
+```
+
+```{r}
+# Crear columna de significancia directamente en deg_results
+deg_results4$Significant <- "No"
+deg_results4$Significant[deg_results4$adj.P.Val < 0.05 & deg_results4$logFC > 1] <- "Up"
+deg_results4$Significant[deg_results4$adj.P.Val < 0.05 & deg_results4$logFC < -1] <- "Down"
+```
+
+
+```{r}
+# Volcano plot
+ggplot(deg_results4, aes(x = logFC, y = -log10(adj.P.Val), color = Significant)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_color_manual(values = c("Down" = "blue", "Up" = "red", "No" = "grey")) +
+  theme_minimal() +
+  labs(title = "Volcano plot: Tumor vs Normal",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "black") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black")
+```
+
+```{r}
+# Seleccionar los 20 genes más significativos por ID original
+top_gene_ids4 <- rownames(deg_results4[order(deg_results4$adj.P.Val), ])[1:20]
+top_gene_ids4 <- top_gene_ids4[top_gene_ids4 %in% rownames(expr_mat)]
+
+# Extraer submatriz de expresión
+expr_top4 <- expr_mat[top_gene_ids4, sample_map4$GSM, drop = FALSE]
+
+# Convertir a numérico
+expr_top4 <- apply(expr_top4, 2, as.numeric)
+rownames(expr_top4) <- top_gene_ids4
+
+# Crear anotación para las muestras
+annotation_col4 <- data.frame(
+  Condition = factor(sample_map4$Type)
+)
+rownames(annotation_col4) <- sample_map4$GSM
+
+# Añadir nombres de genes (GeneSymbol) para mostrar en el heatmap
+# Asegúrate de que deg_results tiene columna GeneSymbol
+gene_symbols4 <- rownames(deg_results4)[match(top_gene_ids4, rownames(deg_results4))]
+
+# Sustituir rownames por los nombres de gen si existen
+rownames(expr_top4) <- ifelse(is.na(gene_symbols4) | gene_symbols == "",
+                             top_gene_ids4,
+                             gene_symbols4)
+
+# Dibujar el heatmap
+pheatmap(
+  expr_top4,
+  scale = "row",
+  annotation_col = annotation_col4,
+  show_rownames = TRUE,
+  show_colnames = FALSE,
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  main = "Top 20 genes más significativos"
+)
+```
+
+```{r}
+# Ordenar por adj.P.Val ascendente
+deg_results_ordered4 <- deg_results4[order(deg_results4$adj.P.Val), ]
+
+# Ver los 10 genes más significativos
+head(deg_results_ordered4, 10)
+```
+
+```{r}
+# Crear objeto con los 20 genes más significativos
+top_genes4 <- head(deg_results_ordered4, 20)
+top_genes4
+```
+
+```{r}
+# Genes sobreexpresados
+up_genes4 <- deg_results_ordered4[deg_results_ordered4$logFC > 0, ]
+# Genes infraexpresados
+down_genes4 <- deg_results_ordered4[deg_results_ordered4$logFC < 0, ]
+
+# Ver los 10 primeros de cada grupo
+head(up_genes4, 10)
+head(down_genes4, 10)
+```
+
+```{r}
+# Filtrar solo genes Up o Down según la columna Significant
+up_genes_filtered4 <- up_genes4[up_genes4$Significant == "Up", ]
+down_genes_filtered4 <- down_genes4[down_genes4$Significant == "Down", ]
+
+# Ordenar por adj.P.Val ascendente y tomar los top 10
+top_up4 <- head(up_genes_filtered4[order(up_genes_filtered4$adj.P.Val), ], 10)
+top_down4 <- head(down_genes_filtered4[order(down_genes_filtered4$adj.P.Val), ], 10)
+
+# Ver resultados
+top_up4
+top_down4
+```
+
+```{r}
+# Seleccionar genes significativos
+deg_sig4 <- subset(deg_results4, adj.P.Val < 0.05 & abs(logFC) > 1)
+
+# Extraer los nombres de genes (símbolos)
+gene_symbols4 <- rownames(deg_sig4)
+
+# Convertir a ENTREZ IDs (requerido por KEGG/GO)
+gene_entrez4 <- mapIds(org.Hs.eg.db,
+                      keys = gene_symbols4,
+                      column = "ENTREZID",
+                      keytype = "SYMBOL",
+                      multiVals = "first")
+
+# Eliminar NAs
+gene_entrez4 <- na.omit(gene_entrez4)
+```
+
+```{r}
+# Análisis de enriquecimiento GO
+ego_bp4 <- enrichGO(gene = gene_entrez4,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = "ENTREZID",
+                   ont = "BP",
+                   pAdjustMethod = "BH",
+                   qvalueCutoff = 0.05,
+                   readable = TRUE)
+```
+
+```{r}
+# Ver los términos GO más enriquecidos
+head(ego_bp4)
+
+# Visualizar los top 10
+barplot(ego_bp4, showCategory = 10, title = "GO - Biological Process")
+dotplot(ego_bp4, showCategory = 10, title = "GO - Biological Process")
+```
+
+```{r}
+# Seleccionar genes con mayor varianza para PCA (mejor separación)
+expr_var4 <- apply(expr_mat, 1, var)
+top_var_genes4 <- names(sort(expr_var4, decreasing = TRUE))[1:500]
+expr_pca4 <- t(expr_mat[top_var_genes4, ])
+
+# PCA
+pca4 <- prcomp(expr_pca4, scale. = TRUE)
+
+# DataFrame con resultados
+pca_df4 <- data.frame(
+  PC1 = pca4$x[, 1],
+  PC2 = pca4$x[, 2],
+  Condition = sample_map4$Type
+)
+
+# Gráfico
+ggplot(pca_df4, aes(x = PC1, y = PC2, color = Condition)) +
+  geom_point(size = 3, alpha = 0.8) +
+  theme_minimal(base_size = 14) +
+  labs(title = "PCA de muestras (Top 500 genes variables)",
+       x = paste0("PC1 (", round(summary(pca4)$importance[2,1]*100, 1), "% var)"),
+       y = paste0("PC2 (", round(summary(pca4)$importance[2,2]*100, 1), "% var)")) +
+  scale_color_manual(values = c("Normal" = "#00AFBB", "Tumor" = "#E7B800"))
+```
+
+```{r}
+summary(pca4)$importance
+```
+
+```{r}
+# Seleccionar los top 20 genes más significativos en lista
+top_genes4 <- rownames(head(deg_results4, 20))
+
+# Extraer la matriz de expresión de esos genes
+expr_top4 <- t(expr_mat[top_genes4, ])
+
+# Matriz de correlación
+cor_matrix4 <- cor(expr_top4, method = "pearson")
+
+# Heatmap de correlaciones
+pheatmap(cor_matrix4, 
+         main = "Correlación entre genes diferenciales (Top 20)",
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation")
+```
+
+```{r}
+# Crear data.frame base con símbolo y estadístico t
+gsea_input_df4 <- data.frame(
+  SYMBOL = rownames(deg_results4),
+  stat = deg_results4$t,
+  stringsAsFactors = FALSE
+)
+
+# Mapear SYMBOL -> ENTREZID
+map_entrez4 <- mapIds(
+  org.Hs.eg.db,
+  keys = gsea_input_df4$SYMBOL,
+  column = "ENTREZID",
+  keytype = "SYMBOL",
+  multiVals = "first"
+)
+
+gsea_input_df4$ENTREZID <- map_entrez4
+
+# Quitar NAs
+gsea_input_df4 <- gsea_input_df4[!is.na(gsea_input_df4$ENTREZID) & !is.na(gsea_input_df4$stat), ]
+
+# Si hay genes con el mismo ENTREZID, quedarse con el más significativo (mayor |t|)
+gsea_input_df4 <- gsea_input_df4 %>%
+  group_by(ENTREZID) %>%
+  slice_max(order_by = abs(stat), n = 1) %>%
+  ungroup()
+
+# Crear vector nombrado ordenado
+geneList4 <- gsea_input_df4$stat
+names(geneList4) <- gsea_input_df4$ENTREZID
+geneList4 <- sort(geneList4, decreasing = TRUE)
+
+# Comprobar que no hay duplicados
+length(geneList4) == length(unique(names(geneList4)))
+```
+
+```{r}
+# Análisis GSEA
+gsea_go4 <- gseGO(
+  geneList = geneList4,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  keyType = "ENTREZID",
+  minGSSize = 10,
+  maxGSSize = 500,
+  pvalueCutoff = 0.05,
+  verbose = TRUE
+)
+```
+
+```{r}
+# GO
+if (!is.null(gsea_go4) && nrow(as.data.frame(gsea_go4)) > 0) {
+  dotplot(gsea_go4, showCategory = 10, split = NULL) + ggtitle("GSEA GO (BP)") + theme(axis.text.y = element_text(size = 9))
+} else {
+  message("gsea_go sin resultados significativos")
+}
+```
+
+```{r}
+# Ridgeplot
+if (!is.null(gsea_go4) && nrow(as.data.frame(gsea_go4))>0) {
+  ridgeplot(gsea_go4, showCategory = 10) + ggtitle("Ridgeplot GSEA GO") + xlab("Enrichment Score") +
+    theme(axis.text.y = element_text(size = 9))
+}
+```
+
+Validación
+```{r}
+# Seleccionar columnas relevantes y nombres de genes coherentes
+
+# Dataset principal (GSE81089)
+# (sus nombres de genes están en columna GeneSymbol)
+deg_81089 <- deg_results %>%
+  select(GeneSymbol, logFC, adj.P.Val) %>%
+  filter(!is.na(GeneSymbol)) %>%
+  distinct(GeneSymbol, .keep_all = TRUE)
+
+# Dataset validación (GSE40419)
+# (sus nombres de genes están en rownames)
+deg_40419 <- deg_results4 %>%
+  rownames_to_column("GeneSymbol") %>%
+  select(GeneSymbol, logFC, adj.P.Val) %>%
+  filter(!is.na(GeneSymbol)) %>%
+  distinct(GeneSymbol, .keep_all = TRUE)
+
+# Filtrar DEGs significativos en cada dataset
+deg_81089_sig <- deg_81089 %>%
+  filter(adj.P.Val < 0.05 & abs(logFC) > 1)
+deg_40419_sig <- deg_40419 %>%
+  filter(adj.P.Val < 0.05 & abs(logFC) > 1)
+
+# Definir conjuntos de genes significativos
+genes_81089 <- deg_81089_sig$GeneSymbol
+genes_40419 <- deg_40419_sig$GeneSymbol
+
+# Calcular solapamiento básico
+genes_comunes <- intersect(genes_81089, genes_40419)
+genes_unicos_81089 <- setdiff(genes_81089, genes_40419)
+genes_unicos_40419 <- setdiff(genes_40419, genes_81089)
+
+cat("Genes significativos en GSE81089:", length(genes_81089), "\n")
+cat("Genes significativos en GSE40419:", length(genes_40419), "\n")
+cat("Genes comunes significativos:", length(genes_comunes), "\n")
+
+# Diagrama de Venn
+venn_data <- list(GSE81089 = genes_81089, GSE40419 = genes_40419)
+ggvenn(venn_data, fill_color = c("#00AFBB", "#E7B800"), stroke_size = 0.8, set_name_size = 4)
+
+# Separar por dirección de cambio (sobre vs infra)
+up_81089 <- deg_81089_sig %>% filter(logFC > 1)
+down_81089 <- deg_81089_sig %>% filter(logFC < -1)
+
+up_40419 <- deg_40419_sig %>% filter(logFC > 1)
+down_40419 <- deg_40419_sig %>% filter(logFC < -1)
+
+common_up <- intersect(up_81089$GeneSymbol, up_40419$GeneSymbol)
+common_down <- intersect(down_81089$GeneSymbol, down_40419$GeneSymbol)
+
+cat("\nGenes sobreexpresados comunes:", length(common_up),
+    "\nGenes infraexpresados comunes:", length(common_down), "\n")
+
+# Crear tabla resumen
+resumen_degs <- tibble(
+  Categoria = c("Total_DEGs_GSE81089", "Total_DEGs_GSE40419",
+                "Comunes_significativos", "Comunes_sobreexpresados", "Comunes_infraexpresados"),
+  N_genes = c(length(genes_81089), length(genes_40419),
+              length(genes_comunes), length(common_up), length(common_down))
+)
+
+knitr::kable(resumen_degs, caption = "Resumen de genes diferencialmente expresados (DEGs) en ambos datasets")
+```
+
+```{r}
+# Preparar datos combinados por nombre de gen (para comparar todo)
+comparacion <- inner_join(deg_81089, deg_40419, by = "GeneSymbol", suffix = c(".81089", ".40419"))
+
+# Correlación de logFC entre datasets (todos los genes comunes)
+cor_pearson <- cor(comparacion$logFC.81089, comparacion$logFC.40419, method = "pearson")
+cor_spearman <- cor(comparacion$logFC.81089, comparacion$logFC.40419, method = "spearman")
+
+cat("Correlación Pearson:", round(cor_pearson, 3), "\n")
+cat("Correlación Spearman:", round(cor_spearman, 3), "\n")
+
+# Scatterplot logFC entre datasets
+ggplot(comparacion, aes(x = logFC.81089, y = logFC.40419)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", color = "red", se = FALSE) +
+  theme_minimal() +
+  labs(
+    title = paste0("Correlación logFC entre GSE81089 y GSE40419\n(Pearson = ",
+                   round(cor_pearson, 2), ", Spearman = ", round(cor_spearman, 2), ")"),
+    x = "log2FC (GSE81089 - dataset principal)",
+    y = "log2FC (GSE40419 - validación)"
+  )
+
+# Concordancia de dirección de cambio (signo de logFC)
+comparacion$direccion_concordante <- sign(comparacion$logFC.81089) == sign(comparacion$logFC.40419)
+prop_concordancia <- mean(comparacion$direccion_concordante, na.rm = TRUE)
+cat("\nProporción de genes con misma dirección de cambio:", round(prop_concordancia*100, 2), "%\n")
+
+# Test de Fisher para solapamiento de DEGs significativos
+# Crear universo común de genes presentes en ambos datasets
+todos_genes <- nrow(comparacion)
+DEG_81089 <- comparacion$GeneSymbol %in% genes_81089
+DEG_40419 <- comparacion$GeneSymbol %in% genes_40419
+
+tabla_fisher <- table(DEG_81089, DEG_40419)
+fisher_res <- fisher.test(tabla_fisher)
+
+cat("\nTest de Fisher para solapamiento de DEGs:\n")
+print(tabla_fisher)
+cat("p-valor =", signif(fisher_res$p.value, 4), "\n")
+
+# Tabla resumen de métricas de validación
+validacion_resumen <- tibble(
+  Metricas = c("Correlación Pearson", "Correlación Spearman", 
+               "Proporción dirección concordante", "p-valor Fisher (solapamiento DEGs)"),
+  Valor = c(round(cor_pearson, 3), round(cor_spearman, 3),
+            paste0(round(prop_concordancia*100, 2), "%"),
+            signif(fisher_res$p.value, 3))
+)
+
+knitr::kable(validacion_resumen, caption = "Métricas de validación entre GSE81089 y GSE40419")
+```
+
+```{r}
+#Heatmap
+# Seleccionar los genes top del dataset principal
+top_genes_81089 <- deg_81089_sig %>%
+  arrange(adj.P.Val) %>%
+  slice(1:20) %>%
+  pull(GeneSymbol)
+
+cat("Número de genes top seleccionados:", length(top_genes_81089), "\n")
+
+# Extraer expresión de esos genes en el dataset de validación
+expr_validacion <- expr_mat[rownames(expr_mat) %in% top_genes_81089, ]
+
+# Normalizar por filas
+expr_scaled <- t(scale(t(expr_validacion)))
+
+# Crear anotaciones para el heatmap
+annotation_col <- data.frame(Grupo = condition4)
+rownames(annotation_col) <- colnames(expr_scaled)
+
+# Generar heatmap
+pheatmap(expr_scaled,
+         annotation_col = annotation_col,
+         show_rownames = TRUE,
+         show_colnames = FALSE,
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         color = colorRampPalette(c("navy", "white", "firebrick3"))(50),
+         main = "Validación: expresión de genes top de GSE81089 en GSE40419")
+```
+
+```{r}
+# Extraer los términos más enriquecidos de cada dataset
+top_go_81089 <- ego_bp@result %>%
+  arrange(p.adjust) %>%
+  slice(1:20) %>%
+  select(ID, Description, p.adjust)
+
+top_go_40419 <- ego_bp4@result %>%
+  arrange(p.adjust) %>%
+  slice(1:20) %>%
+  select(ID, Description, p.adjust)
+
+# Comparar términos coincidentes
+common_terms <- intersect(top_go_81089$Description, top_go_40419$Description)
+cat("Términos GO comunes entre los top 20:", length(common_terms), "\n")
+
+# Visualizar coincidencias
+venn_data_go <- list(GSE81089 = top_go_81089$Description,
+                     GSE40419 = top_go_40419$Description)
+ggvenn(venn_data_go, fill_color = c("#00AFBB", "#E7B800"), set_name_size = 4)
+
+# Gráfico
+common_go <- top_go_81089 %>%
+  filter(Description %in% common_terms)
+
+ggplot(common_go, aes(x = reorder(Description, -log10(p.adjust)), y = -log10(p.adjust))) +
+  geom_bar(stat = "identity", fill = "#00AFBB") +
+  coord_flip() +
+  labs(title = "Términos GO comunes entre datasets",
+       x = "", y = "-log10(p.adjust)") +
+  theme_minimal()
+```
+
+```{r}
+# Extraer los términos más enriquecidos de cada dataset
+top_gsea_81089 <- gsea_go@result %>%
+  arrange(p.adjust) %>%
+  slice(1:20) %>%
+  select(ID, Description, p.adjust)
+
+top_gsea_40419 <- gsea_go4@result %>%
+  arrange(p.adjust) %>%
+  slice(1:20) %>%
+  select(ID, Description, p.adjust)
+
+# Comparar términos coincidentes
+common_terms2 <- intersect(top_gsea_81089$Description, top_gsea_40419$Description)
+cat("Términos GO comunes entre los top 20:", length(common_terms2), "\n")
+
+# Visualizar coincidencias
+venn_data_gsea <- list(GSE81089 = top_gsea_81089$Description,
+                     GSE40419 = top_gsea_40419$Description)
+ggvenn(venn_data_gsea, fill_color = c("#00AFBB", "#E7B800"), set_name_size = 4)
+
+# Gráfico
+common_gsea <- top_gsea_81089 %>%
+  filter(Description %in% common_terms2)
+
+ggplot(common_gsea, aes(x = reorder(Description, -log10(p.adjust)), y = -log10(p.adjust))) +
+  geom_bar(stat = "identity", fill = "#00AFBB") +
+  coord_flip() +
+  labs(title = "Términos GSEA comunes entre datasets",
+       x = "", y = "-log10(p.adjust)") +
+  theme_minimal()
+```
